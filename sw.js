@@ -1,87 +1,84 @@
 /* EcoInforme — Service Worker
-   ---------------------------------------------------------------------------
-   Estrategia deliberadamente conservadora para una app clínica:
-
-   1. NETWORK-FIRST para el documento (HTML) y recursos propios: siempre se
-      intenta traer la versión más nueva desde la red; el caché es solo el
-      respaldo para cuando NO hay conexión. Así, una versión nueva desplegada
-      en Vercel se toma apenas hay internet y nunca queda "pegada" una vieja.
-
-   2. Supabase y cualquier origen externo (CDN de html2canvas/jsPDF) NUNCA se
-      cachean por el SW: se dejan pasar directo a la red. Los datos de pacientes
-      siempre son frescos.
-
-   3. skipWaiting + clients.claim: un SW nuevo reemplaza al viejo de inmediato,
-      evitando que quede una versión intermedia sirviendo archivos desactualizados.
-
-   Para forzar una purga de caché al publicar cambios, subí el número de versión.
-*/
-const VERSION = '2026-07-02-r40';
+   ----------------------------------------------------------------------------
+   IMPORTANTE: bumpeá VERSION en CADA release, junto con el build string de
+   index.html. Cambiar VERSION invalida la caché vieja y fuerza la actualización.
+   Estrategia:
+   - Navegación / HTML  -> network-first: la versión nueva se toma apenas hay
+     conexión (no se queda pegado en caché). Si no hay red, usa la copia cacheada.
+   - Assets y librerías CDN -> cache-first: carga instantánea y funciona offline.
+   ---------------------------------------------------------------------------- */
+const VERSION = 'v105';
 const CACHE = 'ecoinforme-' + VERSION;
-
-/* Solo se precachean recursos propios y estáticos (íconos, manifest, shell).
-   El HTML se cachea en tiempo de ejecución vía network-first. */
-const PRECACHE = [
+const ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
+  './references.json',
+  './logo.png',
+  './icon-180.png',
   './icon-192.png',
   './icon-512.png',
   './icon-512-maskable.png',
-  './icon-180.png'
+  'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/dexie/3.2.4/dexie.js'
 ];
-
-self.addEventListener('install', function(event){
-  self.skipWaiting();
-  event.waitUntil(
-    caches.open(CACHE).then(function(cache){
-      /* addAll falla si un solo recurso falla; usamos add individual tolerante */
-      return Promise.all(PRECACHE.map(function(url){
-        return cache.add(url).catch(function(){ /* ignorar recurso ausente */ });
-      }));
-    })
+self.addEventListener('install', (e) => {
+  e.waitUntil(
+    caches.open(CACHE)
+      .then((c) => c.addAll(ASSETS).catch(() => {})) // si algún asset falta, no aborta la instalación
+      .then(() => self.skipWaiting())
   );
 });
-
-self.addEventListener('activate', function(event){
-  event.waitUntil(
-    caches.keys().then(function(keys){
-      return Promise.all(keys.map(function(k){
-        if(k !== CACHE) return caches.delete(k); /* purga versiones viejas */
-      }));
-    }).then(function(){ return self.clients.claim(); })
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
   );
 });
-
-self.addEventListener('fetch', function(event){
-  const req = event.request;
-
-  /* Solo GET; el resto (POST/PATCH a Supabase, etc.) pasa directo a la red. */
-  if(req.method !== 'GET') return;
-
-  const url = new URL(req.url);
-
-  /* Distinto origen (Supabase, CDNs): no interceptar, siempre red. */
-  if(url.origin !== self.location.origin) return;
-
-  /* Extra seguridad: nunca cachear la API REST de Supabase aunque cambie el host. */
-  if(url.hostname.indexOf('supabase') !== -1) return;
-
-  /* NETWORK-FIRST: intentamos red; si falla (offline), servimos caché. */
-  event.respondWith(
-    fetch(req).then(function(res){
-      /* Guardamos una copia fresca en caché para uso offline futuro. */
-      if(res && res.status === 200 && res.type === 'basic'){
-        const copy = res.clone();
-        caches.open(CACHE).then(function(cache){ cache.put(req, copy); });
-      }
-      return res;
-    }).catch(function(){
-      return caches.match(req).then(function(cached){
-        if(cached) return cached;
-        /* Fallback de navegación offline: servir el shell. */
-        if(req.mode === 'navigate') return caches.match('./index.html');
-        return new Response('', { status: 504, statusText: 'Offline' });
+self.addEventListener('fetch', (e) => {
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  /* IMPORTANTE (fix r82): las respuestas REST de Supabase nunca deben pasar
+     por la caché del Service Worker. Si se cachean, un dispositivo puede
+     recibir una respuesta vieja (o la de otro request) en vez de pegarle
+     a la red, y datos creados en un dispositivo (ej. iPhone) no aparecen
+     en otro (ej. Mac) aunque haya conexión. Network-only, sin cache.put
+     ni caches.match, para todo lo que sea *.supabase.co/rest/v1/*. */
+  if (req.url.includes('.supabase.co/rest/v1/')) {
+    e.respondWith(fetch(req));
+    return;
+  }
+  const accept = req.headers.get('accept') || '';
+  const isHTML = req.mode === 'navigate' || accept.includes('text/html');
+  /* r92: references.json (biblioteca de ECO STRESS) también va network-first:
+     si se edita y se sube a GitHub, los dispositivos toman la versión nueva
+     apenas hay red, sin necesidad de cambiar VERSION. Offline usa la cacheada. */
+  const isRefs = req.url.includes('references.json');
+  if (isHTML || isRefs) {
+    // network-first: siempre intenta la versión más nueva
+    e.respondWith(
+      fetch(req)
+        .then((resp) => {
+          const clone = resp.clone();
+          caches.open(CACHE).then((c) => c.put(req, clone));
+          return resp;
+        })
+        .catch(() => caches.match(req).then((r) => r || caches.match('./index.html')))
+    );
+    return;
+  }
+  // cache-first para el resto (íconos, logo, librerías CDN)
+  e.respondWith(
+    caches.match(req).then((cached) => {
+      if (cached) return cached;
+      return fetch(req).then((resp) => {
+        if (resp && resp.status === 200 && (resp.type === 'basic' || resp.type === 'cors')) {
+          const clone = resp.clone();
+          caches.open(CACHE).then((c) => c.put(req, clone));
+        }
+        return resp;
       });
     })
   );
