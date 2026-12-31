@@ -499,7 +499,7 @@ table.rp-wm td.num{white-space:nowrap;}
         <button id="btnChangePass" style="flex:1;padding:6px;border:1px solid var(--line);background:transparent;color:var(--gray-2);border-radius:6px;font-size:11px;cursor:pointer;">Cambiar clave</button>
         <button id="btnLogout" style="flex:1;padding:6px;border:1px solid var(--line);background:transparent;color:var(--gray-2);border-radius:6px;font-size:11px;cursor:pointer;">Cerrar sesión</button>
       </div>
-      <div style="text-align:center;font-size:10px;color:var(--gray-3);margin-top:6px;">build 2026-12-31-r110</div>
+      <div style="text-align:center;font-size:10px;color:var(--gray-3);margin-top:6px;">build 2026-12-31-r111</div>
     </div>
   </div>
   <div class="main" id="main"></div>
@@ -531,6 +531,10 @@ const SUPABASE_KEY = 'sb_publishable__v3RdhJpN8Fx9nyROZ6uaA_IPEsyf-S';
    volvió a tocar "Guardar" al ver que "no se guardó"— el reintento hace upsert
    sobre el MISMO id en vez de crear una fila duplicada. Requiere que la columna
    'id' de las tablas sea uuid (el default estándar en proyectos nuevos de Supabase). */
+/* r111: fecha de HOY en la hora local del dispositivo (Argentina/Colombia). Antes se
+   usaba la fecha UTC: los estudios hechos después de las 21 h (AR) salían con la
+   fecha del día siguiente. */
+function localDateISO(){ const d=new Date(); return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10); }
 function genId(){
   if(window.crypto && crypto.randomUUID) return crypto.randomUUID();
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c){
@@ -4005,7 +4009,7 @@ const StressModule = (()=>{
     st = study || {
       id: genId(), tipo:'stress',
       p_nombre: patient.nombre, p_sexo: patient.sexo||'', p_edad: patient.edad||'', p_doc: patient.documento||'',
-      fecha: new Date().toISOString().slice(0,10), hallazgos: []
+      fecha: localDateISO(), hallazgos: []
     };
     st.tipo = 'stress';
     const isNew = !study;
@@ -4062,6 +4066,7 @@ const StressModule = (()=>{
     try{ window.print(); } finally { setTimeout(()=>{ document.title = prev; }, 800); }
   }
   async function save(){
+    if(!st.fecha) st.fecha = localDateISO();   // fecha borrada: se usa hoy
     st.descManual = descOv; st.conclManual = conclOv;
     st.descBase = descOv!==null ? descBaseS : null; st.conclBase = conclOv!==null ? conclBaseS : null;
     try{ const j = {}; LAST_KEYS.forEach(k=>{ if(s[k]) j[k] = s[k]; }); j.xmode = s.express ? 'express' : 'full'; ReportPrefs.set('stressLast', JSON.stringify(j)); }catch(e){}
@@ -4613,7 +4618,7 @@ const App = (()=>{
     currentStudy = studyId ? await StudyService.get(studyId) : {
       id: genId(),
       patientIdRef: patientId, p_nombre: patient.nombre, p_sexo: patient.sexo||'', p_edad: patient.edad||'',
-      p_doc: patient.documento||'', fecha: new Date().toISOString().slice(0,10), hallazgos: []
+      p_doc: patient.documento||'', fecha: localDateISO(), hallazgos: []
     };
     if(!currentStudy.hallazgos) currentStudy.hallazgos=[];
     descOverride = currentStudy.descManual || null;
@@ -5522,6 +5527,7 @@ const App = (()=>{
   async function saveCurrentStudy(patientId, studyId){
     readFieldsIntoStudy();
     currentStudy.mode = expressMode ? 'express' : 'full';
+    if(!currentStudy.fecha) currentStudy.fecha = localDateISO();   // fecha borrada: se usa hoy
     currentStudy.images = pendingImages;
     currentStudy.descManual = descOverride;
     currentStudy.conclManual = conclOverride;
