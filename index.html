@@ -499,7 +499,7 @@ table.rp-wm td.num{white-space:nowrap;}
         <button id="btnChangePass" style="flex:1;padding:6px;border:1px solid var(--line);background:transparent;color:var(--gray-2);border-radius:6px;font-size:11px;cursor:pointer;">Cambiar clave</button>
         <button id="btnLogout" style="flex:1;padding:6px;border:1px solid var(--line);background:transparent;color:var(--gray-2);border-radius:6px;font-size:11px;cursor:pointer;">Cerrar sesión</button>
       </div>
-      <div style="text-align:center;font-size:10px;color:var(--gray-3);margin-top:6px;">build 2026-12-31-r109</div>
+      <div style="text-align:center;font-size:10px;color:var(--gray-3);margin-top:6px;">build 2026-12-31-r110</div>
     </div>
   </div>
   <div class="main" id="main"></div>
@@ -5622,14 +5622,48 @@ const AuthGate = (()=>{
           cache: 'no-store'
         }
       );
-      if(!res.ok) return;
+      if(!res.ok) return false;
       const rows = await res.json();
-      if(rows && rows[0] && rows[0].auth_hash) currentHash = rows[0].auth_hash;
+      if(rows && rows[0] && rows[0].auth_hash){ currentHash = rows[0].auth_hash; return true; }
     }catch(e){ /* sin red: se usa el fallback embebido */ }
+    return false;
   }
+  /* r110: la sesión guarda una "huella" de la clave con la que se entró (parte del
+     mismo hash que ya es público en Supabase; nunca la clave). Si la clave cambia
+     desde cualquier dispositivo, la huella deja de coincidir y la sesión se cierra
+     sola en TODOS los demás. Sin conexión no se puede verificar: se sigue adentro. */
+  const sessionMark = (hash)=> 'h:' + String(hash||'').slice(0, 24);
+  let appStarted = false, locked = false;
   function startApp(){
     document.getElementById('authGate').style.display = 'none';
+    locked = false;
+    if(appStarted) return;   // se volvió a ingresar tras un bloqueo: la app ya estaba abierta
+    appStarted = true;
     App.init();
+  }
+  /* Bloquea la pantalla con la puerta de clave SIN recargar: si había un informe a
+     medio escribir, no se pierde; queda tapado hasta ingresar la clave nueva. */
+  function lockSession(reason){
+    try{ localStorage.removeItem(AUTH_LS_KEY); }catch(e){}
+    if(locked) return; locked = true;
+    const gate = document.getElementById('authGate');
+    const err = document.getElementById('authErr');
+    const input = document.getElementById('authInput');
+    if(err){ err.className = 'err'; err.textContent = reason || ''; }
+    if(input) input.value = '';
+    gate.style.display = '';
+    setTimeout(()=>{ if(input) input.focus(); }, 50);
+  }
+  let verifying = false;
+  async function verifySession(){
+    if(verifying || locked || !appStarted) return;
+    let mark = null; try{ mark = localStorage.getItem(AUTH_LS_KEY); }catch(e){}
+    if(!mark) return;
+    verifying = true;
+    try{
+      const ok = await fetchCurrentHash();
+      if(ok && mark !== sessionMark(currentHash)) lockSession('La clave cambió. Ingresá la clave nueva.');
+    } finally { verifying = false; }
   }
   async function attempt(){
     const input = document.getElementById('authInput');
@@ -5639,7 +5673,8 @@ const AuthGate = (()=>{
     if(hashReadyPromise){ try{ await hashReadyPromise; }catch(e){} } // esperar el hash vigente antes de comparar
     const hash = await sha256Hex(val);
     if(hash === currentHash){
-      try{ localStorage.setItem(AUTH_LS_KEY, '1'); }catch(e){}
+      try{ localStorage.setItem(AUTH_LS_KEY, sessionMark(hash)); }catch(e){}
+      document.getElementById('authErr').textContent = '';
       startApp();
     } else {
       err.textContent = 'Clave incorrecta';
@@ -5671,12 +5706,14 @@ const AuthGate = (()=>{
   }
   function init(){
     let already = false;
-    try{ already = localStorage.getItem(AUTH_LS_KEY) === '1'; }catch(e){}
+    /* Vale la huella nueva ('h:…') y también el '1' de versiones anteriores: este
+       último se verifica apenas hay conexión y, como no tiene huella, pide la
+       clave UNA vez (así ningún dispositivo viejo queda con sesión abierta). */
+    try{ const v = localStorage.getItem(AUTH_LS_KEY); already = !!v && (v==='1' || v.startsWith('h:')); }catch(e){}
     hashReadyPromise = fetchCurrentHash(); // se guarda la promesa: attempt() la espera antes de comparar
     /* r107: ANTES estos botones se enlazaban después del "return" de abajo, así
        que con la sesión ya abierta (el caso normal) "Cerrar sesión" no hacía nada. */
     bindSessionButtons();
-    if(already){ startApp(); return; }
     const input = document.getElementById('authInput');
     const btn = document.getElementById('authBtn');
     const forgotLink = document.getElementById('authForgotLink');
@@ -5691,6 +5728,12 @@ const AuthGate = (()=>{
     });
     forgotBtn.addEventListener('click', forgotPassword);
 
+    // Verificación de la sesión: al abrir, al volver a la app y cada 2 minutos
+    document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible') verifySession(); });
+    window.addEventListener('online', verifySession);
+    setInterval(verifySession, 120000);
+
+    if(already){ startApp(); hashReadyPromise.then(()=> verifySession()); return; }
     setTimeout(()=> input.focus(), 50);
   }
 
@@ -5722,7 +5765,7 @@ const AuthGate = (()=>{
     const inp = 'width:100%;border:1px solid var(--line);border-radius:6px;padding:10px;font-size:15px;margin-top:8px;box-sizing:border-box;';
     m.innerHTML = `<div style="background:var(--paper,#fff);border-radius:10px;padding:18px;width:100%;max-width:320px;">
       <div style="font-weight:600;font-size:15px;margin-bottom:4px;">Cambiar clave</div>
-      <div style="font-size:11.5px;color:var(--gray-2);">Vale para todos tus dispositivos.</div>
+      <div style="font-size:11.5px;color:var(--gray-2);">Vale para todos tus dispositivos. Los demás dispositivos van a pedir la clave nueva.</div>
       <input id="chCur" type="password" autocomplete="current-password" placeholder="Clave actual" style="${inp}">
       <input id="chNew" type="password" autocomplete="new-password" placeholder="Clave nueva (mínimo 6)" style="${inp}">
       <input id="chNew2" type="password" autocomplete="new-password" placeholder="Repetir clave nueva" style="${inp}">
@@ -5752,6 +5795,7 @@ const AuthGate = (()=>{
         const data = await res.json().catch(()=>({}));
         if(res.ok && data.ok===true){
           currentHash = await sha256Hex(n1);
+          try{ localStorage.setItem(AUTH_LS_KEY, sessionMark(currentHash)); }catch(e){}
           msg.style.color = '#2E7D4F'; msg.textContent = 'Listo, clave cambiada. Usala la próxima vez que ingreses.';
           setTimeout(()=> m.remove(), 1800);
         } else {
