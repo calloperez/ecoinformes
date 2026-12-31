@@ -494,8 +494,12 @@ table.rp-wm td.num{white-space:nowrap;}
     <div class="sidebar-foot">
       <button class="btn" id="btnNewPatient">+ Nuevo paciente</button>
       <div id="syncStatus" style="text-align:center;font-size:10px;color:var(--gray-3);margin-top:6px;">●  En línea</div>
-      <button id="btnLogout" style="width:100%;margin-top:8px;padding:6px;border:1px solid var(--line);background:transparent;color:var(--gray-2);border-radius:6px;font-size:11px;cursor:pointer;">Cerrar sesión</button>
-      <div style="text-align:center;font-size:10px;color:var(--gray-3);margin-top:6px;">build 2026-12-27-r106</div>
+      <button id="btnDayExport" style="width:100%;margin-top:8px;padding:7px;border:1px solid var(--line);background:var(--paper);color:var(--ink);border-radius:6px;font-size:12px;cursor:pointer;">📤 Exportar / borrar estudios</button>
+      <div style="display:flex;gap:6px;margin-top:8px;">
+        <button id="btnChangePass" style="flex:1;padding:6px;border:1px solid var(--line);background:transparent;color:var(--gray-2);border-radius:6px;font-size:11px;cursor:pointer;">Cambiar clave</button>
+        <button id="btnLogout" style="flex:1;padding:6px;border:1px solid var(--line);background:transparent;color:var(--gray-2);border-radius:6px;font-size:11px;cursor:pointer;">Cerrar sesión</button>
+      </div>
+      <div style="text-align:center;font-size:10px;color:var(--gray-3);margin-top:6px;">build 2026-12-31-r109</div>
     </div>
   </div>
   <div class="main" id="main"></div>
@@ -2120,8 +2124,22 @@ const PdfService = (()=>{
     }));
   }
 
-  async function downloadFromElement(el, name, shareText){
-    if(!window.html2canvas||!window.jspdf){ alert('No se pudo cargar el generador de PDF.'); return; }
+  /* r109: genera el PDF (Blob) de un informe con html2canvas + jsPDF y paginación
+     por bloques. Lo usa "Exportar / borrar estudios" para armar UN ARCHIVO POR
+     ESTUDIO y compartirlos juntos (WhatsApp, Mail, Archivos). */
+  async function renderBlob(srcEl, opts){
+    if(!window.html2canvas||!window.jspdf) throw new Error('No se pudo cargar el generador de PDF (revisá la conexión y recargá la app).');
+    /* Se trabaja sobre una COPIA de la hoja colgada directo del <body>: dentro del
+       editor, el panel con scroll recortaba el final (firma/registro) y desfasaba
+       los cortes de página. La copia va sin botones ni campos editables. */
+    const host = document.createElement('div');
+    host.style.cssText = 'position:absolute;left:0;top:0;z-index:-1;background:#fff;';
+    const el = srcEl.cloneNode(true);
+    el.removeAttribute('id');
+    el.querySelectorAll('[id]').forEach(n=> n.removeAttribute('id'));
+    el.querySelectorAll('[contenteditable]').forEach(n=> n.removeAttribute('contenteditable'));
+    el.querySelectorAll('.rp-reset, button').forEach(n=> n.remove());
+    host.appendChild(el); document.body.appendChild(host);
     try{
       const ftBtn = document.getElementById('fontToggle');
       const ftPanel = document.getElementById('fontPanel');
@@ -2140,7 +2158,7 @@ const PdfService = (()=>{
       /* Ancho FIJO para el export, independiente del tamaño de letra elegido en pantalla
          y del dispositivo. Así el PDF sale IGUAL desde iPhone, Mac, Windows o Android
          (antes dependía de un ajuste guardado por dispositivo y variaba en cada uno). */
-      const EXPORT_CW=1120;
+      const EXPORT_CW=(opts&&opts.width)||1120;
       el.style.width=EXPORT_CW+'px';
       /* El ancho lógico del papel (CW) es lo que se mapea al ancho útil A4 (186mm).
          Un CW mayor → la tipografía ocupa menor fracción de la página → entra más por
@@ -2324,9 +2342,14 @@ const PdfService = (()=>{
         first=false;
       }
 
+      return pdf.output('blob');
+    } finally { host.remove(); }
+  }
+  async function downloadFromElement(el, name, shareText){
+    try{
+      const pdfBlob = await renderBlob(el);
       const fileName=(name||'informe').replace(/[^a-z0-9_\-]/gi,'_')+'.pdf';
       const shareTitle=shareText||'Informe de Ecocardiograma Doppler Color';
-      const pdfBlob=pdf.output('blob');
       let shared=false;
       if(navigator.share&&navigator.canShare){
         try{
@@ -2349,7 +2372,7 @@ const PdfService = (()=>{
       alert('No se pudo generar el PDF.\n\n'+(err&&err.message?err.message:''));
     }
   }
-  return { downloadFromElement };
+  return { downloadFromElement, renderBlob };
 })();
 
 /* =====================================================================
@@ -4058,9 +4081,185 @@ const StressModule = (()=>{
   }
   /* Para pruebas: expone el análisis sin UI */
   function _analyzeFor(study){ const ps=st, pss=s; st=study; s=study.stress; try{ return analyze(); } finally { st=ps; s=pss; } }
-  return { open, MOD_LABEL, _analyzeFor };
+  /* r107: conclusión de un estudio guardado (para "Estudios del día"), sin tocar el editor abierto */
+  function _conclFor(study){ const ps=st, pss=s; st=study; s=study.stress||{}; try{ return conclude(analyze()); } finally { st=ps; s=pss; } }
+  return { open, MOD_LABEL, _analyzeFor, _conclFor };
 })();
 
+
+/* ---------------- StudyBatch (r108) ----------------
+   Panel "Estudios": lista con casillas para elegir varios estudios (por fecha,
+   por defecto hoy, o de todas las fechas; con buscador por nombre) y:
+   - Exportar PDF: genera UN PDF POR ESTUDIO (informe completo) y los comparte
+     juntos: iPhone → WhatsApp / Mail / Archivos; compu → se descargan.
+   - Eliminar: borra todos los elegidos de una vez (en el dispositivo y en la
+     nube), con confirmación. */
+const StudyBatch = (()=>{
+  const esc = (t)=> String(t==null?'':t).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const localToday = ()=>{ const d=new Date(); return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10); };
+  const fmtDate = (iso)=>{ const [y,m,d]=(iso||'').split('-'); return d?`${d}/${m}/${y}`:(iso||''); };
+  async function loadStudies(day){   // day = null -> todas las fechas
+    const rows = day ? await LocalDB.studies.where('fecha').equals(day).toArray() : await LocalDB.studies.toArray();
+    const live = rows.filter(s=>!s._deleted);
+    const pats = {};
+    for(const s of live){ if(s.patientId && !(s.patientId in pats)) pats[s.patientId] = await PatientService.get(s.patientId); }
+    return live.filter(s=> pats[s.patientId]!==null)
+      .map(s=>({ s, p: pats[s.patientId]||{} }))
+      .sort((a,b)=> (b.s.fecha||'').localeCompare(a.s.fecha||'') || (a.s.updated_at||'').localeCompare(b.s.updated_at||''));
+  }
+  const nameOf = it=> it.s.p_nombre || it.p.nombre || 'Sin nombre';
+  function typeOf(s){
+    if(s.tipo==='stress') return 'Eco estrés' + (StressModule.MOD_LABEL && s.stress && StressModule.MOD_LABEL[s.stress.modalidad] ? ' · '+StressModule.MOD_LABEL[s.stress.modalidad] : '') + ((s.stress&&s.stress.validado)?'':' · borrador');
+    return 'Eco Doppler color' + (s.vi_fevi ? ' · FEVI '+s.vi_fevi+'%' : '');
+  }
+
+  async function open(){
+    const old = document.getElementById('batchModal'); if(old) old.remove();
+    const m = document.createElement('div');
+    m.id = 'batchModal';
+    m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:10000;display:flex;align-items:center;justify-content:center;padding:10px;';
+    const b = 'flex:1;min-width:130px;padding:11px;border-radius:6px;cursor:pointer;font-size:13.5px;font-weight:600;';
+    m.innerHTML = `<div style="background:var(--paper,#fff);border-radius:10px;padding:14px;width:100%;max-width:560px;max-height:94vh;display:flex;flex-direction:column;">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+        <div style="font-weight:600;font-size:15px;flex:1;">Estudios</div>
+        <button id="bxClose" style="border:none;background:transparent;font-size:22px;cursor:pointer;line-height:1;padding:0 4px;">×</button>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;font-size:12.5px;">
+        <input id="bxDate" type="date" style="border:1px solid var(--line);border-radius:6px;padding:6px;font-size:14px;">
+        <label style="display:flex;align-items:center;gap:4px;"><input type="checkbox" id="bxAll"> Todas las fechas</label>
+        <input id="bxSearch" placeholder="Buscar paciente…" style="flex:1;min-width:120px;border:1px solid var(--line);border-radius:6px;padding:6px;font-size:14px;">
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;padding:6px 4px;border-bottom:1px solid var(--line);">
+        <input type="checkbox" id="bxSelAll" style="width:18px;height:18px;"> <span id="bxCount">Seleccionar todos</span>
+      </label>
+      <div id="bxList" style="flex:1;overflow:auto;min-height:120px;"></div>
+      <div id="bxMsg" style="font-size:12px;color:var(--gray-2);min-height:16px;margin:6px 0;"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="bxPdf" style="${b}border:none;background:var(--ink,#222);color:#fff;">📄 Exportar PDF</button>
+        <button id="bxDel" style="${b}border:1px solid #e6c2b5;background:#fff;color:#B3432A;">🗑 Eliminar</button>
+      </div>
+      <button id="bxPrint" style="${b}display:none;border:none;background:#1B6B6B;color:#fff;margin-top:8px;padding:13px;"></button>
+    </div>`;
+    document.body.appendChild(m);
+    const $ = id=>document.getElementById(id);
+    let items = [], sel = new Set(), busy = false, touched = false;
+    const close = ()=>{
+      if(busy) return;
+      m.remove();
+      if(touched) App.finishBatch();
+    };
+    $('bxClose').onclick = close;
+    m.addEventListener('click', e=>{ if(e.target===m) close(); });
+    $('bxDate').value = localToday();
+
+    function visible(){
+      const q = ($('bxSearch').value||'').toLowerCase().trim();
+      return items.filter(it=> !q || nameOf(it).toLowerCase().includes(q) || String(it.s.p_doc||it.p.documento||'').toLowerCase().includes(q));
+    }
+    function paint(){
+      const vis = visible();
+      $('bxList').innerHTML = vis.length ? vis.map(it=>`
+        <label style="display:flex;align-items:center;gap:10px;padding:9px 4px;border-bottom:1px solid var(--line);cursor:pointer;">
+          <input type="checkbox" class="bx-it" data-id="${esc(it.s.id)}" ${sel.has(it.s.id)?'checked':''} style="width:18px;height:18px;flex:none;">
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(nameOf(it))}</div>
+            <div style="font-size:11.5px;color:var(--gray-2);">${esc(fmtDate(it.s.fecha))} · ${esc(typeOf(it.s))}</div>
+          </div>
+        </label>`).join('') : '<div style="padding:16px 4px;font-size:12.5px;color:var(--gray-2);">No hay estudios.</div>';
+      $('bxList').querySelectorAll('.bx-it').forEach(cb=> cb.onchange = ()=>{ cb.checked ? sel.add(cb.dataset.id) : sel.delete(cb.dataset.id); resetPrint(); counts(); });
+      counts();
+    }
+    function counts(){
+      const vis = visible(), n = sel.size;
+      $('bxSelAll').checked = vis.length>0 && vis.every(it=> sel.has(it.s.id));
+      $('bxCount').textContent = n ? `${n} seleccionado${n>1?'s':''}` : 'Seleccionar todos';
+      $('bxPdf').textContent = '📄 Exportar PDF' + (n?` (${n})`:'');
+      $('bxDel').textContent = '🗑 Eliminar' + (n?` (${n})`:'');
+      const off = !n || busy;
+      $('bxPdf').disabled = $('bxDel').disabled = off;
+      $('bxPdf').style.opacity = $('bxDel').style.opacity = off ? '.45' : '1';
+    }
+    function resetPrint(){ $('bxPrint').style.display = 'none'; }
+    async function load(selectAll){
+      $('bxList').innerHTML = '<div style="padding:16px 4px;font-size:12.5px;color:var(--gray-2);">Cargando…</div>';
+      items = await loadStudies($('bxAll').checked ? null : $('bxDate').value);
+      $('bxDate').disabled = $('bxAll').checked;
+      const ids = new Set(items.map(it=>it.s.id));
+      sel = selectAll ? ids : new Set([...sel].filter(id=> ids.has(id)));
+      resetPrint(); paint();
+    }
+    // Un día concreto: todos marcados de entrada. "Todas las fechas": ninguno.
+    $('bxDate').onchange = ()=> load(true);
+    $('bxAll').onchange = ()=>{ sel = new Set(); load(!$('bxAll').checked); };
+    $('bxSearch').oninput = paint;
+    $('bxSelAll').onchange = ()=>{
+      const vis = visible();
+      if($('bxSelAll').checked) vis.forEach(it=> sel.add(it.s.id)); else vis.forEach(it=> sel.delete(it.s.id));
+      resetPrint(); paint();
+    };
+
+    $('bxDel').onclick = async ()=>{
+      const chosen = items.filter(it=> sel.has(it.s.id)); if(!chosen.length) return;
+      const lista = chosen.slice(0,8).map(it=>'• '+nameOf(it)+' ('+fmtDate(it.s.fecha)+')').join('\n') + (chosen.length>8?`\n… y ${chosen.length-8} más`:'');
+      if(!confirm(`¿Eliminar ${chosen.length} estudio${chosen.length>1?'s':''}?\n\n${lista}\n\nSe borran en este dispositivo y en la nube. No se puede deshacer.`)) return;
+      busy = true; touched = true; counts();
+      let ok = 0, fail = 0;
+      for(const it of chosen){
+        try{ await StudyService.remove(it.s.id); ok++; sel.delete(it.s.id); }catch(e){ console.error(e); fail++; }
+        $('bxMsg').textContent = `Eliminando… ${ok+fail}/${chosen.length}`;
+      }
+      busy = false;
+      await load(false);
+      $('bxMsg').textContent = `Eliminados: ${ok}` + (fail?` · fallaron: ${fail}`:'');
+    };
+
+    /* r109: UN PDF POR ESTUDIO (no uno combinado). Se generan todos y después,
+       con un toque, se comparten juntos desde la hoja de compartir del iPhone
+       (WhatsApp, Mail, Guardar en Archivos). En la compu se descargan uno por uno. */
+    const safeName = (t)=> String(t||'informe').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9_\-]+/gi,'_').replace(/^_+|_+$/g,'') || 'informe';
+    $('bxPdf').onclick = async ()=>{
+      const chosen = items.filter(it=> sel.has(it.s.id)); if(!chosen.length) return;
+      const drafts = chosen.filter(it=> it.s.tipo==='stress' && !(it.s.stress&&it.s.stress.validado)).length;
+      if(drafts && !confirm(`${drafts} eco estrés todavía ${drafts>1?'son borradores':'es borrador'} (no validado). ¿Incluirlos igual?`)) return;
+      busy = true; touched = true; counts(); resetPrint();
+      const files = [], used = {}, failed = [];
+      for(let k=0;k<chosen.length;k++){
+        const it = chosen[k];
+        $('bxMsg').textContent = `Generando PDF ${k+1} de ${chosen.length}: ${nameOf(it)}…`;
+        try{
+          const paper = await App.openForExport(it.s.id);
+          if(!paper) throw new Error('el informe no se dibujó');
+          const blob = await PdfService.renderBlob(paper, { width: 800 }); // tamaño de letra parecido al PDF de siempre
+          let base = safeName(nameOf(it)) + '_' + (it.s.fecha||'') + (it.s.tipo==='stress' ? '_estres' : '');
+          if(used[base]){ used[base]++; base += '_' + used[base]; } else used[base] = 1;
+          files.push(new File([blob], base + '.pdf', { type:'application/pdf' }));
+        }catch(e){ console.error(e); failed.push(nameOf(it)); }
+      }
+      busy = false; counts();
+      if(!files.length){ $('bxMsg').textContent = 'No se pudo generar ningún PDF.' + (failed.length?' '+failed.join(', '):''); return; }
+      const canShareFiles = !!(navigator.share && navigator.canShare && (()=>{ try{ return navigator.canShare({ files }); }catch(e){ return false; } })());
+      $('bxMsg').textContent = `Listo: ${files.length} PDF${files.length>1?' separados':''} (uno por estudio).` + (failed.length?` No se pudieron generar: ${failed.join(', ')}.`:'') + (canShareFiles ? ' Tocá Compartir y elegí WhatsApp, Mail o Guardar en Archivos.' : '');
+      $('bxPrint').textContent = canShareFiles ? `📤 Compartir ${files.length} PDF` : `⬇ Descargar ${files.length} PDF`;
+      $('bxPrint').style.display = 'block';
+      $('bxPrint').onclick = async ()=>{
+        if(canShareFiles){
+          try{ await navigator.share({ files, title: files.length>1 ? `Informes (${files.length})` : files[0].name }); return; }
+          catch(e){ if(e && e.name==='AbortError') return; console.warn('share', e); }
+        }
+        // Compu (o si compartir falla): descarga cada archivo por separado
+        files.forEach((f,i)=> setTimeout(()=>{
+          const url = URL.createObjectURL(f), a = document.createElement('a');
+          a.href = url; a.download = f.name; document.body.appendChild(a); a.click();
+          setTimeout(()=>{ a.remove(); URL.revokeObjectURL(url); }, 1500);
+        }, i*400));
+      };
+    };
+    load(true);
+  }
+  const btn = document.getElementById('btnDayExport');
+  if(btn) btn.addEventListener('click', open);
+  return { open, loadStudies };
+})();
 
 const App = (()=>{
   let patients=[];
@@ -5350,7 +5549,26 @@ const App = (()=>{
     }catch(e){ console.error(e); alert('No se pudo guardar el estudio.\n\n'+e.message); }
   }
 
-  return { init };
+  /* r109: para "Exportar / borrar estudios". Abre el estudio en su editor de
+     siempre y espera a que se dibuje el informe; devuelve la hoja (#paper) ya
+     lista para pasarla al generador de PDF. No guarda ni modifica nada. */
+  async function openForExport(studyId){
+    const st = await StudyService.get(studyId); if(!st) return null;
+    await openStudyEditor(st.patientId, studyId);
+    const sleep = ms=> new Promise(r=>setTimeout(r, ms));
+    let paper = null;
+    for(let i=0;i<60;i++){ paper = document.getElementById('paper'); if(paper && paper.querySelector('.rp-footer')) break; await sleep(100); }
+    await sleep(350); // el estrés redibuja con un pequeño retardo
+    paper = document.getElementById('paper');
+    return (paper && paper.querySelector('.rp-footer')) ? paper : null;
+  }
+  async function finishBatch(){
+    try{ patients = await PatientService.list(); }catch(e){}
+    renderPatientList();
+    const pid = currentPatientId;
+    if(pid && patients.some(p=>p.id===pid)) openPatient(pid); else renderWelcome();
+  }
+  return { init, openForExport, finishBatch };
 })();
 
 /* ---------------- AuthGate ----------------
@@ -5455,6 +5673,9 @@ const AuthGate = (()=>{
     let already = false;
     try{ already = localStorage.getItem(AUTH_LS_KEY) === '1'; }catch(e){}
     hashReadyPromise = fetchCurrentHash(); // se guarda la promesa: attempt() la espera antes de comparar
+    /* r107: ANTES estos botones se enlazaban después del "return" de abajo, así
+       que con la sesión ya abierta (el caso normal) "Cerrar sesión" no hacía nada. */
+    bindSessionButtons();
     if(already){ startApp(); return; }
     const input = document.getElementById('authInput');
     const btn = document.getElementById('authBtn');
@@ -5470,23 +5691,78 @@ const AuthGate = (()=>{
     });
     forgotBtn.addEventListener('click', forgotPassword);
 
-    /* Botón "Cerrar sesión" en el sidebar: vive fuera del authGate, en el DOM
-       principal de la app (oculto por display:none del propio authGate mientras
-       no hay sesión). Al tocarlo, se borra el flag de localStorage y se recarga
-       la página: init() vuelve a correr desde cero, no encuentra el flag, y
-       muestra la pantalla de clave otra vez. Solo afecta a este dispositivo/
-       navegador — no invalida el hash en Supabase ni cierra sesión en otros
-       dispositivos. */
+    setTimeout(()=> input.focus(), 50);
+  }
+
+  /* Botones de sesión del sidebar (Cerrar sesión / Cambiar clave). Cerrar sesión
+     borra el flag de este dispositivo y recarga: vuelve a pedir la clave. No
+     cierra la sesión en otros dispositivos. */
+  function bindSessionButtons(){
     const logoutBtn = document.getElementById('btnLogout');
-    if(logoutBtn){
+    if(logoutBtn && !logoutBtn._bound){
+      logoutBtn._bound = true;
       logoutBtn.addEventListener('click', ()=>{
         if(!confirm('¿Cerrar sesión? Vas a tener que ingresar la clave de nuevo.')) return;
         try{ localStorage.removeItem(AUTH_LS_KEY); }catch(e){}
         location.reload();
       });
     }
+    const chBtn = document.getElementById('btnChangePass');
+    if(chBtn && !chBtn._bound){ chBtn._bound = true; chBtn.addEventListener('click', openChangePass); }
+  }
 
-    setTimeout(()=> input.focus(), 50);
+  /* Cambiar clave: verifica la clave actual acá y en el servidor; el servidor
+     (/api/change-password, con la service_role) guarda el hash nuevo en
+     app_settings. Sin esa función subida, avisa y sugiere "¿Olvidaste tu clave?". */
+  function openChangePass(){
+    const old = document.getElementById('chPassModal'); if(old) old.remove();
+    const m = document.createElement('div');
+    m.id = 'chPassModal';
+    m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;';
+    const inp = 'width:100%;border:1px solid var(--line);border-radius:6px;padding:10px;font-size:15px;margin-top:8px;box-sizing:border-box;';
+    m.innerHTML = `<div style="background:var(--paper,#fff);border-radius:10px;padding:18px;width:100%;max-width:320px;">
+      <div style="font-weight:600;font-size:15px;margin-bottom:4px;">Cambiar clave</div>
+      <div style="font-size:11.5px;color:var(--gray-2);">Vale para todos tus dispositivos.</div>
+      <input id="chCur" type="password" autocomplete="current-password" placeholder="Clave actual" style="${inp}">
+      <input id="chNew" type="password" autocomplete="new-password" placeholder="Clave nueva (mínimo 6)" style="${inp}">
+      <input id="chNew2" type="password" autocomplete="new-password" placeholder="Repetir clave nueva" style="${inp}">
+      <div id="chMsg" style="font-size:12px;min-height:16px;margin-top:8px;color:#B23A3A;"></div>
+      <div style="display:flex;gap:8px;margin-top:6px;">
+        <button id="chCancel" style="flex:1;padding:10px;border:1px solid var(--line);background:transparent;border-radius:6px;cursor:pointer;">Cancelar</button>
+        <button id="chOk" style="flex:1;padding:10px;border:none;background:var(--ink,#222);color:#fff;border-radius:6px;cursor:pointer;">Guardar</button>
+      </div></div>`;
+    document.body.appendChild(m);
+    const $ = id=>document.getElementById(id);
+    const msg = $('chMsg');
+    $('chCancel').onclick = ()=> m.remove();
+    m.addEventListener('click', e=>{ if(e.target===m) m.remove(); });
+    setTimeout(()=> $('chCur').focus(), 50);
+    $('chOk').onclick = async ()=>{
+      const cur = $('chCur').value, n1 = $('chNew').value, n2 = $('chNew2').value;
+      msg.style.color = '#B23A3A';
+      if(!cur || !n1){ msg.textContent = 'Completá las claves.'; return; }
+      if(n1.length < 6){ msg.textContent = 'La clave nueva debe tener al menos 6 caracteres.'; return; }
+      if(n1 !== n2){ msg.textContent = 'Las claves nuevas no coinciden.'; return; }
+      if(!navigator.onLine){ msg.textContent = 'Necesitás conexión para cambiar la clave.'; return; }
+      $('chOk').disabled = true; msg.style.color = 'var(--gray-2)'; msg.textContent = 'Guardando...';
+      try{
+        await fetchCurrentHash();
+        if((await sha256Hex(cur)) !== currentHash){ msg.style.color='#B23A3A'; msg.textContent = 'La clave actual no es correcta.'; $('chOk').disabled=false; return; }
+        const res = await fetch('/api/change-password', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ current: cur, next: n1 }) });
+        const data = await res.json().catch(()=>({}));
+        if(res.ok && data.ok===true){
+          currentHash = await sha256Hex(n1);
+          msg.style.color = '#2E7D4F'; msg.textContent = 'Listo, clave cambiada. Usala la próxima vez que ingreses.';
+          setTimeout(()=> m.remove(), 1800);
+        } else {
+          msg.style.color='#B23A3A';
+          msg.textContent = (res.status===404 || (res.ok && data.ok!==true))
+            ? 'Falta subir api/change-password.js a GitHub. Mientras tanto: cerrá sesión y usá "¿Olvidaste tu clave?".'
+            : (data.error || 'No se pudo cambiar la clave.');
+          $('chOk').disabled = false;
+        }
+      }catch(e){ msg.style.color='#B23A3A'; msg.textContent = 'Sin conexión: no se pudo cambiar la clave.'; $('chOk').disabled = false; }
+    };
   }
   return { init };
 })();
